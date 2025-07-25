@@ -562,6 +562,73 @@ class GptNeoxMLP(nn.Module):
         x = F.gelu(x, approximate=self.config.gelu_approximate)
         return self.proj(x)
 
+###############################
+# Low Rank Virtual Residual Channel Adapter for Linear
+###############################
+class LowRankVirtualResidualChannelAdapterLinear(nn.Module):
+    """LoRA:  y = Wx + B( Cx ) , where B∈R^{out×r}, C∈R^{r×in} (rank r≪min).
+    W can be shared (frozen) or omitted when using base‑split scheme.
+    Here we **reduce full width** by using base_out + (B@C) as the missing half.
+    """
+    def __init__(self, in_feat, out_feat, base_ratio=0.5, rank=64, bias=True):
+        super().__init__()
+        base_out = max(1, int(out_feat * base_ratio))
+        lora_out = out_feat - base_out
+        self.base = nn.Linear(in_feat, base_out, bias=False)
+        # Low‑rank B and C mapping from in→lora_out via rank r
+        self.lora_A = nn.Linear(in_feat, rank, bias=False)
+        self.lora_B = nn.Linear(rank, lora_out, bias=False)
+        # Zero‑init LoRA to keep start behaviour identical to base
+        nn.init.zeros_(self.lora_A.weight)
+        nn.init.zeros_(self.lora_B.weight)
+        self.bias = nn.Parameter(torch.zeros(out_feat)) if bias else None
+        self.base_out, self.rank, self.lora_out = base_out, rank, lora_out
+
+    def forward(self, x):
+        # Explicitly cast weight for each linear operation to match input dtype
+        h_base = F.linear(x, self.base.weight.to(x.dtype))
+        
+        # Chain of LoRA operations with explicit casting
+        lora_A_out = F.linear(x, self.lora_A.weight.to(x.dtype))
+        lora_B_out = F.linear(lora_A_out, self.lora_B.weight.to(x.dtype))
+        h_lora = F.relu(lora_B_out)
+
+        y = torch.cat([h_base, h_lora], dim=-1)
+        if self.bias is not None:
+            y = y + self.bias.to(x.dtype)
+        return y
+
+###############################
+# Low Rank Virtual Residual Channel Adapter for Llama MLP
+###############################
+
+class LowRankVirtualResidualChannelAdapterLlamaMLP(nn.Module):
+    """LLaMA FFN with split‑width (base + adapter) on gate/up, and optional LoRA rank.
+    The down_proj remains full but could be similarly adapted.
+    """
+    def __init__(self, config, intermediate_size: Optional[int] = None, base_ratio=0.5, rank=4) -> None:
+        super().__init__()
+        self.intermediate_size = intermediate_size or config.intermediate_size
+        # gate & up use low‑rank adapter variant
+        self.fc_1 = LowRankVirtualResidualChannelAdapterLinear(config.n_embd,
+                                              self.intermediate_size,
+                                              base_ratio=base_ratio,
+                                              rank=rank,
+                                              bias=config.bias)
+        self.fc_2   = LowRankVirtualResidualChannelAdapterLinear(config.n_embd,
+                                              self.intermediate_size,
+                                              base_ratio=base_ratio,
+                                              rank=rank,
+                                              bias=config.bias)
+        # down proj keeps full width (could also be split)
+        self.proj = nn.Linear(self.intermediate_size, config.n_embd,
+                                   bias=config.bias)
+
+    def forward(self, x):
+        x_fc_1 = self.fc_1(x)          # [..., d_int]
+        x_fc_2 = self.fc_2(x)            # [..., d_int]
+        x = F.silu(x_fc_1) * x_fc_2    # SwiGLU / GeGLU etc.
+        return self.proj(x)
 
 class LLaMAMLP(nn.Module):
     def __init__(self, config: Config, intermediate_size: Optional[int] = None) -> None:

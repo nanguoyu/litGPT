@@ -2115,6 +2115,7 @@ tiny_llama = [
         norm_class_name="RMSNorm",  # original TinyLlama use FusedRMSNorm
         norm_eps=1e-5,
         mlp_class_name="LLaMAMLP",
+        # mlp_class_name="LowRankVirtualResidualChannelAdapterLlamaMLP",
         intermediate_size=5632,
         n_query_groups=4,
     )
